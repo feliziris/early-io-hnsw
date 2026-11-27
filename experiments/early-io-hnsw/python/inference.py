@@ -584,6 +584,7 @@ def main() -> None:
     fp = accumulator["fp"]
     fn = accumulator["fn"]
     final_positive_count = tp + fn
+    issued_prefetch_count = tp + fp
     expected_async_reads = tp + fp if prefetch_enabled else 0
     expected_demand_reads = fn if prefetch_enabled else final_positive_count
     if raw_io["async_prefetch_read_count"] != expected_async_reads:
@@ -616,9 +617,14 @@ def main() -> None:
             ),
             "tp_decision_delay_sum": accumulator["tp_delay_sum"],
             "tp_decision_delay_count": delay_count,
-            "wasted_io_ratio": fp / final_positive_count if final_positive_count else 0.0,
+            "wasted_io_ratio": (
+                fp / issued_prefetch_count if issued_prefetch_count else 0.0
+            ),
             "wasted_io_numerator_fp": fp,
-            "wasted_io_denominator_tp_plus_fn": final_positive_count,
+            "wasted_io_denominator_tp_plus_fp": issued_prefetch_count,
+            "fp_per_ground_truth": (
+                fp / final_positive_count if final_positive_count else 0.0
+            ),
             "prefetch_tp": tp,
             "prefetch_fp": fp,
             "prefetch_fn": fn,

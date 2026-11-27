@@ -52,8 +52,9 @@ label 0 weight = 1 + search_progress
 ```
 
 Test evaluation also simulates irreversible, unique-node prefetch decisions at
-threshold 0.5. It reports `wasted_io_ratio = FP/(TP+FN)` and the mean timestep
-delay from each node's first result-queue appearance to its first prefetch.
+threshold 0.5. It reports `wasted_io_ratio = FP/(TP+FP)`, retains
+`fp_per_ground_truth = FP/(TP+FN)`, and reports the mean timestep delay from
+each node's first result-queue appearance to its first prefetch.
 
 ROC-AUC and PR-AUC use timestep-rank observations, so a node that remains in the
 queue for several timesteps contributes several scores. AUC sweeps thresholds

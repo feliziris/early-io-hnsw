@@ -25,7 +25,11 @@ from dataset import (
     read_split,
 )
 from model import HnswGru, HnswLstm
-from losses import weighted_bce_with_tp_delay
+from losses import (
+    loss_search_progress,
+    soft_first_crossing_loss,
+    weighted_bce_with_tp_delay,
+)
 from schema import FEATURE_NAMES
 
 
@@ -50,12 +54,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--prefetch-threshold", type=float, default=0.5,
                         help="first score at or above this value triggers one prefetch per node")
-    parser.add_argument("--loss", choices=("io_aware", "io_aware_delay"), default="io_aware",
-                        help="legacy I/O-aware BCE or query-normalized BCE plus TP delay")
+    parser.add_argument(
+        "--loss",
+        choices=("io_aware", "io_aware_delay", "soft_first_crossing"),
+        default="io_aware",
+        help="training objective; soft_first_crossing contains no BCE term",
+    )
     parser.add_argument("--delay-loss-weight", type=float, default=1.0,
                         help="lambda_D for io_aware_delay (default: 1)")
+    parser.add_argument("--gamma-d", type=float, default=1.0,
+                        help="TP-delay weight for soft_first_crossing")
+    parser.add_argument("--gamma-fp", type=float, default=1.0,
+                        help="unique-negative FP weight for soft_first_crossing")
+    parser.add_argument("--c-fn", type=float, default=1.0,
+                        help="never-prefetch TP cost for soft_first_crossing")
+    parser.add_argument("--tau", type=float, default=0.5,
+                        help="soft trigger temperature for soft_first_crossing")
     parser.add_argument("--min-prefetch-recall", type=float, default=0.95,
                         help="minimum validation unique-prefetch recall for best-model selection")
+    parser.add_argument("--checkpoint-selection", choices=("wasted-io", "tp-delay"),
+                        default="wasted-io")
     return parser.parse_args()
 
 
@@ -93,10 +111,14 @@ def valid_mask(lengths: torch.Tensor, time_count: int) -> torch.Tensor:
 
 
 def io_aware_loss(logits, labels, search_progress, lengths):
-    """Masked I/O-aware BCE: y=1 weight 1, y=0 weight 1+progress."""
+    """Masked I/O-aware BCE using loss-only progress t/(T-1)."""
     valid = valid_mask(lengths, logits.shape[1]).unsqueeze(-1).float()
     raw = F.binary_cross_entropy_with_logits(logits, labels, reduction="none")
-    progress = search_progress.unsqueeze(-1)
+    if search_progress.shape != logits.shape[:2]:
+        raise ValueError("search_progress must have [batch,time] shape")
+    progress = loss_search_progress(
+        lengths, logits.shape[1], logits.dtype
+    ).unsqueeze(-1)
     weights = labels + (1.0 - labels) * (1.0 + progress)
     # Preserve the original implementation: sum over k, then average over
     # valid query timesteps. Padded timesteps contribute exactly zero.
@@ -144,7 +166,9 @@ def update_prefetch_metrics(
     """Accumulate unique-node prefetch decisions independently per query."""
     for batch_index in range(probabilities.shape[0]):
         timestep_count = int(lengths[batch_index])
-        final_set = {int(value) for value in final_ids[batch_index].tolist()}
+        final_set = {
+            int(value) for value in final_ids[batch_index].tolist() if int(value) >= 0
+        }
         first_entry = {}
         prefetched = set()
 
@@ -180,6 +204,7 @@ def finalize_prefetch_metrics(accumulator):
     tp = accumulator["tp"]
     fp = accumulator["fp"]
     fn = accumulator["fn"]
+    issued = tp + fp
     precision = tp / max(tp + fp, 1)
     recall = tp / max(tp + fn, 1)
     return {
@@ -189,7 +214,8 @@ def finalize_prefetch_metrics(accumulator):
         "prefetch_precision": precision,
         "prefetch_recall": recall,
         "prefetch_f1": 2 * precision * recall / max(precision + recall, 1e-12),
-        "wasted_io_ratio": fp / max(tp + fn, 1),
+        "wasted_io_ratio": fp / issued if issued else 0.0,
+        "fp_per_ground_truth": fp / max(tp + fn, 1),
         "decision_delay_mean": accumulator["delay_sum"] / max(accumulator["delay_count"], 1),
         "decision_delay_count": accumulator["delay_count"],
         "tp_decision_delay_mean": accumulator["tp_delay_sum"] / max(accumulator["tp_delay_count"], 1),
@@ -213,11 +239,12 @@ def checkpoint_selection_key(metrics, min_prefetch_recall):
 def run_epoch(
     model, loader, device, optimizer=None, collect_metrics=False,
     prefetch_threshold=0.5, loss_type="io_aware", delay_loss_weight=1.0,
+    gamma_d=1.0, gamma_fp=1.0, c_fn=1.0, tau=0.5,
 ):
     training = optimizer is not None
     model.train(training)
     loss_sum = 0.0
-    bce_sum = delay_sum = 0.0
+    bce_sum = delay_sum = fp_loss_sum = 0.0
     query_count = 0
     all_logits, all_labels = [], []
     prefetch_accumulator = new_prefetch_accumulator() if collect_metrics else None
@@ -238,6 +265,18 @@ def run_epoch(
                     final_ids.to(device), lengths, threshold=prefetch_threshold,
                     delay_weight=delay_loss_weight,
                 )
+            elif loss_type == "soft_first_crossing":
+                loss, delay, fp_loss = soft_first_crossing_loss(
+                    logits,
+                    node_ids.to(device, non_blocking=True),
+                    final_ids.to(device, non_blocking=True),
+                    lengths,
+                    threshold=prefetch_threshold,
+                    temperature=tau,
+                    gamma_delay=gamma_d,
+                    gamma_fp=gamma_fp,
+                    fn_cost=c_fn,
+                )
             else:
                 raise ValueError(f"Unknown loss: {loss_type}")
             if training:
@@ -249,6 +288,9 @@ def run_epoch(
         if loss_type == "io_aware_delay":
             bce_sum += float(bce.detach()) * batch_size
             delay_sum += float(delay.detach()) * batch_size
+        elif loss_type == "soft_first_crossing":
+            delay_sum += float(delay.detach()) * batch_size
+            fp_loss_sum += float(fp_loss.detach()) * batch_size
         query_count += batch_size
         if collect_metrics:
             valid_logits, valid_labels = collect_valid(logits, labels, lengths)
@@ -266,6 +308,11 @@ def run_epoch(
     if loss_type == "io_aware_delay":
         result.update(bce_loss=bce_sum / max(query_count, 1),
                       delay_loss=delay_sum / max(query_count, 1))
+    elif loss_type == "soft_first_crossing":
+        result.update(
+            tp_delay_loss=delay_sum / max(query_count, 1),
+            fp_loss=fp_loss_sum / max(query_count, 1),
+        )
     if collect_metrics:
         result.update(metrics_from_arrays(
             torch.cat(all_logits).numpy(), torch.cat(all_labels).numpy()
@@ -298,6 +345,17 @@ def main() -> None:
         raise ValueError("delay-loss-weight must be finite and non-negative")
     if args.loss == "io_aware_delay" and args.prefetch_threshold <= 0:
         raise ValueError("io_aware_delay requires prefetch-threshold > 0")
+    for name, value in (
+        ("gamma-d", args.gamma_d),
+        ("gamma-fp", args.gamma_fp),
+        ("c-fn", args.c_fn),
+    ):
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and non-negative")
+    if not math.isfinite(args.tau) or args.tau <= 0:
+        raise ValueError("tau must be finite and positive")
+    if args.loss == "soft_first_crossing" and not 0 < args.prefetch_threshold < 1:
+        raise ValueError("soft_first_crossing requires 0 < prefetch-threshold < 1")
     seed_everything(args.seed)
     device = select_device(args.device)
     output = Path(args.output)
@@ -338,23 +396,43 @@ def main() -> None:
         "model_type": args.model_type,
         "loss": args.loss, "prefetch_threshold": args.prefetch_threshold,
         "delay_loss_weight": args.delay_loss_weight,
-        "bce_reduction": ("per_query_mean_of_timestep_slot_means"
-                          if args.loss == "io_aware_delay" else "slot_sum_over_valid_batch_timesteps"),
-        "search_progress_definition": "stored pop_count / efSearch",
+        "gamma_d": args.gamma_d, "gamma_fp": args.gamma_fp,
+        "c_fn": args.c_fn, "tau": args.tau,
+        "bce_reduction": (
+            "per_query_mean_of_timestep_slot_means"
+            if args.loss == "io_aware_delay"
+            else "slot_sum_over_valid_batch_timesteps"
+            if args.loss == "io_aware"
+            else "not_applicable"
+        ),
+        "input_search_progress_definition": "stored pop_count / efSearch",
+        "loss_search_progress_definition": (
+            "zero-based t / (T - 1); T is the valid non-final timestep count"
+        ),
         "min_prefetch_recall": args.min_prefetch_recall,
         "selection_rule": (
-            "recall_constraint_then_min_wasted_io_then_min_tp_decision_delay"
+            "min_tp_decision_delay_then_max_recall_then_min_wasted_io"
+            if args.checkpoint_selection == "tp-delay"
+            else "recall_constraint_then_min_wasted_io_then_min_tp_decision_delay"
         ),
+        "wasted_io_ratio_definition": "prefetch_fp / (prefetch_tp + prefetch_fp)",
         "train_queries": len(train_ids),
         "validation_queries": len(validation_ids),
         "test_queries": len(test_ids),
         "train_positive_labels": positives, "train_negative_labels": negatives,
     }
+    loss_configuration = ""
+    if args.loss == "soft_first_crossing":
+        loss_configuration = (
+            f" gamma_d={args.gamma_d:g} gamma_fp={args.gamma_fp:g}"
+            f" c_fn={args.c_fn:g} tau={args.tau:g}"
+            f" theta={args.prefetch_threshold:g}"
+        )
     print(
         f"model_type={args.model_type} device={device} "
         f"k={train_data.k} input_size={train_data.input_size} "
         f"train={len(train_ids)} validation={len(validation_ids)} "
-        f"test={len(test_ids)} loss={args.loss} "
+        f"test={len(test_ids)} loss={args.loss}{loss_configuration} "
         f"min_prefetch_recall={args.min_prefetch_recall:.3f}",
         flush=True,
     )
@@ -363,8 +441,15 @@ def main() -> None:
     best_selection_key = None
     best_validation = None
     best_epoch = 0
-    loss_options = dict(loss_type=args.loss, delay_loss_weight=args.delay_loss_weight,
-                        prefetch_threshold=args.prefetch_threshold)
+    loss_options = dict(
+        loss_type=args.loss,
+        delay_loss_weight=args.delay_loss_weight,
+        prefetch_threshold=args.prefetch_threshold,
+        gamma_d=args.gamma_d,
+        gamma_fp=args.gamma_fp,
+        c_fn=args.c_fn,
+        tau=args.tau,
+    )
     for epoch in range(1, args.epochs + 1):
         train_result = run_epoch(
             model, train_loader, device, optimizer=optimizer,
@@ -383,13 +468,20 @@ def main() -> None:
             "learning_rate": optimizer.param_groups[0]["lr"],
         }
         history.append(record)
+        loss_components = ""
+        if args.loss == "soft_first_crossing":
+            loss_components = (
+                f" tp_delay_loss={validation_result['tp_delay_loss']:.6f}"
+                f" fp_loss={validation_result['fp_loss']:.6f}"
+            )
         print(
             f"epoch={epoch:03d}/{args.epochs} train_loss={train_result['loss']:.6f} "
             f"validation_loss={validation_result['loss']:.6f} "
             f"validation_roc_auc={validation_result['roc_auc']:.6f} "
             f"prefetch_recall={validation_result['prefetch_recall']:.6f} "
             f"wasted_io={validation_result['wasted_io_ratio']:.6f} "
-            f"tp_delay={validation_result['tp_decision_delay_mean']:.6f} "
+            f"tp_delay={validation_result['tp_decision_delay_mean']:.6f}"
+            f"{loss_components} "
             f"lr={record['learning_rate']:.8f}", flush=True,
         )
         save_checkpoint(
@@ -399,6 +491,13 @@ def main() -> None:
         selection_key = checkpoint_selection_key(
             validation_result, args.min_prefetch_recall
         )
+        if args.checkpoint_selection == "tp-delay":
+            selection_key = (
+                validation_result["prefetch_tp"] > 0,
+                -validation_result["tp_decision_delay_mean"],
+                validation_result["prefetch_recall"],
+                -validation_result["wasted_io_ratio"],
+            )
         if best_selection_key is None or selection_key > best_selection_key:
             best_selection_key = selection_key
             best_validation = validation_result

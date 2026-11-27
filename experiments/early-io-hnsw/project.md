@@ -34,9 +34,9 @@ top-k 설정에 따라 달라지겠지만, 예를 들어 top-10에 대해서 예
 - `P`: 해당 쿼리의 최종 HNSW top-k 노드 집합, `k = |P|`.
 - `y_i`: 노드 `i`가 `P`에 포함되면 1, 아니면 0.
 - `p_{i,t}`: timestep `t`에서 노드 `i`의 예측 확률.
-- `sp_t = pop_count_t / efSearch`: 기존 검색 진행도 정의를 유지한다.
-  `pop_count_t`는 level-0 탐색에서 후보를 pop한 누적 횟수이며,
-  `t / T`로 바꾸지 않는다.
+- `sp_t = t / (T - 1)`: loss 가중치에만 사용하는 검색 진행도다.
+  `t`는 0부터 시작하며 `T = 1`이면 `sp_t = 0`으로 둔다. 모델 입력
+  feature의 `search_progress = pop_count / efSearch`는 변경하지 않는다.
 - `e_i`: 노드 `i`가 결과 큐의 top-k에 처음 등장한 timestep.
 - `theta`: prefetch 결정 threshold. 학습되는 파라미터가 아니라 설정값이다.
 
@@ -55,7 +55,8 @@ L_BCE = (1/T) * sum_{t=1..T} (1/|Q_t|) * sum_{i in Q_t}
 현재 `train.py`의 `io_aware_loss()`는 top-k loss를 합산한 뒤 배치 전체의
 유효 timestep 수로만 나누므로, 위 수식과 정규화 방식에 차이가 있다.
 새 `io_aware_delay` 옵션은 위 수식의 정규화를 적용하며, 기존 `io_aware`
-옵션의 정규화는 유지한다. `1 + sp_t` 가중치 자체는 변경하지 않는다.
+옵션의 정규화는 유지한다. 두 loss 모두 negative 가중치의 `sp_t`를 각
+쿼리의 유효 길이로부터 `t / (T - 1)`로 계산한다.
 
 ### 2. TP Decision Delay Loss
 
@@ -92,3 +93,54 @@ L_total = L_BCE + lambda_D * L_Delay
 
 현재 데이터 로더는 마지막 timestep을 제외하므로, 해당 정책을 유지하면
 `T`와 노드별 이력도 마지막 timestep을 제외한 학습 구간을 기준으로 한다.
+
+### 4. Soft First-Crossing TP-delay + unique-node FP loss
+
+`--loss soft_first_crossing`은 BCE를 전혀 포함하지 않고 다음 loss만 사용한다.
+
+```text
+L_total = gamma_D * L_TP-delay + gamma_FP * L_FP
+```
+
+모델의 slot logit은 매 timestep의 `node_ids`를 사용해 node ID별 이력으로
+재구성한다. 따라서 동일 node가 rank를 옮겨도 같은 이력으로 처리된다.
+
+```text
+h_i,t = sigmoid((z_i,t - logit(theta)) / tau)
+S_i,t = product_{u=e_i..t-1} (1 - h_i,u)
+q_i,t = S_i,t * h_i,t
+q_i,miss = product_{t=e_i..r_i} (1 - h_i,t)
+```
+
+survival product는 구현에서 `logsigmoid`와 누적합을 이용해 log-space로
+계산한다. 최종 top-k node 집합 `P`와 관찰된 unique negative 집합 `N`에
+대해 loss는 다음과 같다.
+
+```text
+L_TP-delay = (1/|P|) * sum_{i in P} [
+    sum_{t=e_i..T-1} ((t-e_i) / max(1, T-e_i)) * q_i,t
+    + c_FN * q_i,miss
+]
+
+L_FP = (1/|N|) * sum_{j in N} (1 - q_j,miss)
+```
+
+negative node가 없는 query의 `L_FP`는 0이다. padding, invalid slot 및 node가
+큐에서 제거된 이후의 timestep은 제외한다. query별 loss를 먼저 계산한 뒤
+batch에서 동일 가중치로 평균한다.
+
+```bash
+python3 train.py --data /path/to/trace.h5 --output /path/to/model \
+  --loss soft_first_crossing \
+  --gamma-d 1.0 --gamma-fp 1.0 --c-fn 1.0 \
+  --tau 0.5 --prefetch-threshold 0.5
+```
+
+validation/test는 loss의 soft trigger가 아니라 실제 probability threshold를
+사용한다. prefetch는 query와 node ID별로 최대 한 번만 발생하며 다음 지표를
+기록한다.
+
+- `tp_decision_delay_mean`: 성공한 TP의 최초 등장부터 hard prefetch까지 지연
+- `prefetch_fp`, `prefetch_fn`, `prefetch_recall`
+- `wasted_io_ratio = FP / (TP + FP)`; 발행한 prefetch가 없으면 0
+- `fp_per_ground_truth = FP / (TP + FN)`; 이전 실험과 비교하기 위한 보조 지표

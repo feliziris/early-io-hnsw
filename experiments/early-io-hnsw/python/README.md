@@ -53,7 +53,9 @@ trace. Loss is applied to all
 non-final timesteps in one causal LSTM pass; the final, already-settled result
 queue is excluded. This avoids repeated computation of overlapping prefixes.
 The loss is the original `io_aware` weighted BCE: positive labels have weight
-1, while negative labels have weight `1 + search_progress`.
+1, while negative labels have weight `1 + t/(T-1)`. This progress is computed
+only for loss weighting; the stored model input feature remains
+`search_progress = pop_count / efSearch`.
 
 ### Weighted BCE + TP Decision Delay
 
@@ -67,8 +69,10 @@ python3 train.py --data /path/to/hnsw_trace.h5 --output /path/to/delay_model \
 The new mode averages BCE over valid top-k slots, then over valid timesteps
 within each query, then over queries. The default `--loss io_aware` retains
 the previous slot-sum / valid-batch-timestep reduction. Consequently the BCE
-scales of these two modes differ. Both use the stored
-`search_progress = pop_count / efSearch` and negative weight `1 + search_progress`.
+scales of these two modes differ. Both use zero-based `t/(T-1)` for the
+negative BCE weight, where `T` is each query's valid non-final sequence length
+and `T=1` maps to zero. This does not change the stored model input feature
+`search_progress = pop_count / efSearch`.
 
 For each final top-k node, the delay term tracks its maximum predicted
 probability since first entry, by node ID even when its rank changes. Each
@@ -83,6 +87,41 @@ loss weight is learned. The history and validation/test metrics report
 `bce_loss` and unweighted `delay_loss` separately. Checkpoints record the loss
 choice, its weight and threshold. Model selection continues using the existing
 validation recall constraint, wasted I/O and TP decision delay.
+
+### Soft First-Crossing TP Delay and Unique-Node FP Loss
+
+The `soft_first_crossing` objective replaces BCE entirely:
+
+```bash
+python3 train.py --data /path/to/hnsw_trace.h5 --output /path/to/model \
+  --loss soft_first_crossing \
+  --gamma-d 1.0 --gamma-fp 1.0 --c-fn 1.0 \
+  --tau 0.5 --prefetch-threshold 0.5
+```
+
+For each query, slot logits are joined by `node_ids`, so a node retains one
+history while its queue rank changes. With
+`h = sigmoid((z - logit(theta)) / tau)`, the implementation computes exclusive
+survival, first-crossing probability and never-crossing probability in log-space.
+Final top-k nodes contribute normalized expected delay plus `c_fn` times their
+miss probability. Each observed unique non-final node contributes its probability
+of triggering at least once. Query losses are averaged equally across a batch;
+padding and invalid slots are excluded. There is no weighted or unweighted BCE in
+this mode.
+
+Validation and test still simulate the real hard threshold and issue at most one
+prefetch per query/node. `wasted_io_ratio` is `FP / (TP + FP)`, with zero used when
+no prefetch is issued. `fp_per_ground_truth = FP / (TP + FN)` is also reported for
+comparison with older experiments.
+
+Run the requested `gamma_FP` sweep on two GPUs with:
+
+```bash
+bash train_lstm_2layer_soft_first_crossing_sweep.sh
+```
+
+The default sweep uses `gamma_FP = 0.25 0.5 1.0 2.0 4.0`, fixed seed 42 and the
+same embedded train/test plus deterministic validation split for every run.
 
 The complete reproducible generation, conversion and training pipeline is:
 
@@ -265,7 +304,9 @@ Faiss HNSW search.
 Test metrics include ordinary timestep/rank classification counts and a
 separate unique-node prefetch simulation. A node is prefetched only the first
 time its score reaches `--prefetch-threshold` (default 0.5); later appearances
-are ignored. `wasted_io_ratio` is `prefetch_fp / (prefetch_tp + prefetch_fn)`.
+are ignored. `wasted_io_ratio` is `prefetch_fp / (prefetch_tp + prefetch_fp)`;
+`fp_per_ground_truth` retains `prefetch_fp / (prefetch_tp + prefetch_fn)` as a
+separate compatibility metric.
 `decision_delay_mean` is the mean difference between a node's first result-queue
 appearance timestep and its first prefetch-decision timestep.
 

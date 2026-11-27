@@ -931,7 +931,13 @@ int main(int argc, char** argv) {
                     raw_data_prefetcher->summary();
             const uint64_t useful_payload_count =
                     raw.prefetch_tp + raw.prefetch_fn;
-            const double wasted_io_ratio = useful_payload_count == 0
+            const uint64_t issued_prefetch_count =
+                    raw.prefetch_tp + raw.prefetch_fp;
+            const double wasted_io_ratio = issued_prefetch_count == 0
+                    ? 0.0
+                    : static_cast<double>(raw.prefetch_fp) /
+                            issued_prefetch_count;
+            const double fp_per_ground_truth = useful_payload_count == 0
                     ? 0.0
                     : static_cast<double>(raw.prefetch_fp) /
                             useful_payload_count;
@@ -950,6 +956,8 @@ int main(int argc, char** argv) {
                       << "raw_prefetch_fp=" << raw.prefetch_fp << '\n'
                       << "raw_prefetch_fn=" << raw.prefetch_fn << '\n'
                       << "raw_wasted_io_ratio=" << wasted_io_ratio << '\n'
+                      << "raw_fp_per_ground_truth=" << fp_per_ground_truth
+                      << '\n'
                       << "raw_total_bytes_read=" << raw.total_bytes_read
                       << '\n';
             print_latency("raw_search", raw.search_latency);

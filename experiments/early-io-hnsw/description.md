@@ -170,7 +170,9 @@ ONNX와 raw I/O 없이
 출력에는 query별 `search`, `data_ready_wait`, `end_to_end` latency 분포와
 비동기 queue wait, 실제 mmap read, decision-to-completion latency가 포함된다.
 `wasted_io_ratio`는 중복 제거된 node 기준으로
-`prefetch_fp / (prefetch_tp + prefetch_fn)`이다.
+`prefetch_fp / (prefetch_tp + prefetch_fp)`이다. 이전 분모를 사용한 값은
+`raw_fp_per_ground_truth = prefetch_fp / (prefetch_tp + prefetch_fn)`로 별도
+출력한다.
 
 전체 query를 batch size 1로 baseline과 prefetch 순서로 반복 실행하려면 다음
 스크립트를 사용한다. 기본값은 1회 반복, k=10, batch size=1, threshold=0.5다.
